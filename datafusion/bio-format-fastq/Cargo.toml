@@ -31,6 +31,9 @@ tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3.0"
+# Tests and examples query through SessionContext::sql; the workspace builds DataFusion
+# without its SQL frontend (see the vcf crate sql feature).
+datafusion = { workspace = true, features = ["sql"] }
 
 [[example]]
 name = "test_fastq_reader"
