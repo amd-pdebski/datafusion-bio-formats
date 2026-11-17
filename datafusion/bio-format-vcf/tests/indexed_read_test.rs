@@ -456,3 +456,102 @@ async fn test_vcf_bounded_region_explain_and_count() -> datafusion::error::Resul
     assert_eq!(count_value(&ctx, sql).await, 1001);
     Ok(())
 }
+
+/// Find the VcfExec line of a query's physical plan.
+async fn vcf_scan_line(ctx: &SessionContext, sql: &str) -> datafusion::error::Result<String> {
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let text = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    Ok(text
+        .lines()
+        .find(|l| l.contains("VcfExec"))
+        .expect("VcfExec in plan")
+        .to_string())
+}
+
+async fn register_vcf(
+    ctx: &SessionContext,
+    name: &str,
+    path: &str,
+) -> datafusion::error::Result<()> {
+    let provider = VcfTableProvider::new(path.to_string(), Some(Vec::new()), None, None, false)?;
+    ctx.register_table(name, Arc::new(provider))?;
+    Ok(())
+}
+
+/// Test: a VCF with only a `.csi` sidecar gets an indexed scan whose results match the
+/// TBI-indexed copy of the same file (regression: CSI was discovered but read as TBI,
+/// so every indexed scan on a CSI-only VCF failed).
+#[tokio::test]
+async fn test_vcf_csi_only_indexed_scan_matches_tbi() -> datafusion::error::Result<()> {
+    for target in [1usize, 4, 8] {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target));
+        register_vcf(&ctx, "tbi", "tests/multi_chrom.vcf.gz").await?;
+        register_vcf(&ctx, "csi", "tests/multi_chrom_csi.vcf.gz").await?;
+
+        let scan = vcf_scan_line(&ctx, "SELECT count(*) FROM csi WHERE chrom = '21'").await?;
+        assert!(
+            scan.contains("index=csi, regions=[21]"),
+            "CSI-only VCF must use an indexed scan: {scan}"
+        );
+
+        for predicate in [
+            "chrom = '21'",
+            "chrom = '22'",
+            "chrom IN ('21', '22')",
+            "chrom = '21' AND start BETWEEN 1 AND 30000000",
+            "chrom = '22' AND start >= 20000000",
+        ] {
+            let tbi =
+                count_value(&ctx, &format!("SELECT count(*) FROM tbi WHERE {predicate}")).await;
+            let csi =
+                count_value(&ctx, &format!("SELECT count(*) FROM csi WHERE {predicate}")).await;
+            assert_eq!(
+                csi, tbi,
+                "CSI vs TBI count for `{predicate}` at target={target}"
+            );
+        }
+        assert_eq!(count_value(&ctx, "SELECT count(*) FROM csi").await, 1000);
+    }
+    Ok(())
+}
+
+/// Test: a CSI with a non-default `min_shift` (bcftools index -c -m 12) splits a bounded
+/// region across partitions with the correct leaf-bin geometry and an exact count.
+#[tokio::test]
+async fn test_vcf_csi_min_shift_12_bounded_region_split() -> datafusion::error::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vcf = dir.path().join("large.vcf.gz");
+    std::fs::copy("tests/multi_chrom_large.vcf.gz", &vcf).expect("copy vcf");
+    std::fs::copy(
+        "tests/data/multi_chrom_large.m12.vcf.gz.csi",
+        dir.path().join("large.vcf.gz.csi"),
+    )
+    .expect("copy csi");
+    let vcf = vcf.to_string_lossy().into_owned();
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
+    register_vcf(&ctx, "csi", &vcf).await?;
+    register_vcf(&ctx, "tbi", "tests/multi_chrom_large.vcf.gz").await?;
+
+    let sql = "SELECT count(*) FROM csi WHERE chrom = '21' AND start BETWEEN 5100000 AND 5200000";
+    let scan = vcf_scan_line(&ctx, sql).await?;
+    assert!(
+        scan.contains("index=csi, regions=[21:5100000-5200000]"),
+        "scan must show the bounded CSI region: {scan}"
+    );
+    assert!(
+        !scan.contains("partitions=1,"),
+        "region should be split across partitions: {scan}"
+    );
+    assert_eq!(count_value(&ctx, sql).await, 1001);
+
+    for predicate in ["chrom = '21'", "chrom = '22' AND start <= 30000000", "TRUE"] {
+        let tbi = count_value(&ctx, &format!("SELECT count(*) FROM tbi WHERE {predicate}")).await;
+        let csi = count_value(&ctx, &format!("SELECT count(*) FROM csi WHERE {predicate}")).await;
+        assert_eq!(csi, tbi, "CSI(m=12) vs TBI count for `{predicate}`");
+    }
+    Ok(())
+}
